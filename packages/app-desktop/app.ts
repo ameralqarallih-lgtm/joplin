@@ -18,6 +18,7 @@ import { _, setLocale } from '@joplin/lib/locale';
 import SpellCheckerService from '@joplin/lib/services/spellChecker/SpellCheckerService';
 import SpellCheckerServiceDriverNative from './services/spellChecker/SpellCheckerServiceDriverNative';
 import bridge from './services/bridge';
+import startBlockedPluginsCheck from './services/plugins/startBlockedPluginsCheck';
 import menuCommandNames from './gui/menuCommandNames';
 import ResourceService from '@joplin/lib/services/ResourceService';
 import ExternalEditWatcher from '@joplin/lib/services/ExternalEditWatcher';
@@ -167,7 +168,7 @@ class Application extends BaseApplication {
 			await ExternalEditWatcher.instance().stopWatching(action.id);
 		}
 
-		// Like a lock made on this device (see enableNoteEncryption), a lock that arrives with a sync ends the note's
+		// Like a lock made on this device (see lockNote), a lock that arrives with a sync ends the note's
 		// external editing, which the UI cannot stop for a locked note. The lock is already saved here, so pending
 		// plaintext edits are dropped rather than saved over the ciphertext.
 		if (action.type === 'NOTE_UPDATE_ONE' && action.note.is_locked && store.getState().watchedNoteFiles.includes(action.note.id)) {
@@ -273,6 +274,7 @@ class Application extends BaseApplication {
 		// The context menu must be setup in renderer process because that's where
 		// the spell checker service lives.
 		electronContextMenu({
+			clipboard: shim.clipboard,
 			shouldShowMenu: (_event: unknown, params: { isEditable: boolean; inputFieldType: string }) => {
 				// params.inputFieldType === 'none' when right-clicking the text editor. This is a bit of a hack to detect it because in this
 				// case we don't want to use the built-in context menu but a custom one.
@@ -385,6 +387,8 @@ class Application extends BaseApplication {
 				ipcRenderer.send('startup-plugins-loaded');
 
 				void afterDefaultPluginsLoaded(service.plugins, getDefaultPluginsInfo(), pluginSettings);
+
+				startBlockedPluginsCheck(this.store());
 			}
 		}, 500);
 	}
