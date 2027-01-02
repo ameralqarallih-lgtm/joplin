@@ -7,6 +7,7 @@ import { createTempDir, setupDatabaseAndSynchronizer, supportDir, switchClient }
 import { MarkupToHtml } from '@joplin/renderer';
 import { FolderEntity, NoteEntity, ResourceEntity } from '../database/types';
 import Resource from '../../models/Resource';
+import InteropService from './InteropService';
 
 
 describe('InteropService_Importer_Md', () => {
@@ -219,6 +220,61 @@ describe('InteropService_Importer_Md', () => {
 		expect(itemIds.length).toBe(0);
 		// The malformed link is imported as-is
 		expect(note.body).toContain('![malformed link](https://malformed_uri/%E0%A4%A.jpg)');
+	});
+
+	it('should not import linked files outside the linked files base directory', async () => {
+		await fs.mkdirp(`${tempDir}/import/sub`);
+		await fs.writeFile(`${tempDir}/secret.txt`, 'secret');
+		await fs.writeFile(`${tempDir}/import/inside.txt`, 'inside');
+		// cSpell:disable
+		await fs.writeFile(`${tempDir}/import/sub/note.html`, '<a href="../inside.txt">a</a><a href="../../secret.txt">b</a><a href="%2E%2E/%2E%2E/secret.txt">c</a><a href="..%5C..%5Csecret.txt">d</a>');
+		// cSpell:enable
+
+		const importer = new InteropService_Importer_Md();
+		await importer.init(`${tempDir}/import`, {
+			format: 'html',
+			outputFormat: ImportModuleOutputFormat.Html,
+			path: `${tempDir}/import`,
+		});
+		importer.setMetadata({ fileExtensions: ['html'] });
+		importer.setLinkedFilesBaseDir(`${tempDir}/import`);
+		await importer.exec({ warnings: [] });
+
+		const note = (await Note.all())[0];
+		const items = await Note.linkedItems(note.body);
+		expect(items.map(i => i.title)).toEqual(['inside.txt']);
+		expect(note.body).toContain('href="../../secret.txt"');
+	});
+
+	it.each(['md', 'md_frontmatter', 'obsidian'])('should only import linked files from the imported directory (%s)', async (format) => {
+		await fs.mkdirp(`${tempDir}/import/sub`);
+		await fs.writeFile(`${tempDir}/outside.dat`, 'outside');
+		await fs.writeFile(`${tempDir}/outside.md`, 'outside');
+		await fs.writeFile(`${tempDir}/import/inside.dat`, 'inside');
+		const outsideLinks = '[b](../../outside.dat) [c](%2e%2e/%2e%2e/outside.dat) [d](../../outside.md)';
+		await fs.writeFile(`${tempDir}/import/sub/note.md`, `[a](../inside.dat) ${outsideLinks}`);
+
+		const result = await InteropService.instance().import({ path: `${tempDir}/import`, format });
+
+		const notes = await Note.all();
+		expect(notes.map(n => n.title)).toEqual(['note']);
+		expect(notes[0].body).toContain(outsideLinks);
+		expect((await Resource.all()).map(r => r.title)).toEqual(['inside.dat']);
+		expect(result.warnings).toHaveLength(2);
+		expect(result.warnings[0]).toContain('outside.dat');
+		expect(result.warnings[1]).toContain('outside.md');
+	});
+
+	it('should import linked files from other directories when importing a single file', async () => {
+		await fs.mkdirp(`${tempDir}/import`);
+		await fs.writeFile(`${tempDir}/outside.dat`, 'outside');
+		await fs.writeFile(`${tempDir}/import/note.md`, '[a](../outside.dat)');
+		const folder = await Folder.save({ title: 'folder' });
+
+		const result = await InteropService.instance().import({ path: `${tempDir}/import/note.md`, format: 'md', destinationFolderId: folder.id });
+
+		expect((await Resource.all()).map(r => r.title)).toEqual(['outside.dat']);
+		expect(result.warnings).toEqual([]);
 	});
 
 	it('should import resources from links with Windows path', async () => {

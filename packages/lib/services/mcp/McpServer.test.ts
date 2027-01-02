@@ -2,12 +2,17 @@ import Setting from '../../models/Setting';
 import Note from '../../models/Note';
 import Folder from '../../models/Folder';
 import Tag from '../../models/Tag';
+import NoteEmbedding from '../../models/NoteEmbedding';
+import ItemChange from '../../models/ItemChange';
+import AiService from '../ai/AiService';
 import SearchEngine from '../search/SearchEngine';
-import { db, setupDatabaseAndSynchronizer, supportDir, switchClient, withWarningSilenced } from '../../testing/test-utils';
-import McpServer from './McpServer';
+import { db, noteLockCipherTextStandIn, setupDatabaseAndSynchronizer, supportDir, switchClient, withWarningSilenced } from '../../testing/test-utils';
+import { setUpSemanticSearch } from '../../testing/ai/semanticSearch';
+import McpServer, { redactToolInput } from './McpServer';
 import { McpProtocolVersion } from './types';
 import shim from '../../shim';
 import { join } from 'path';
+import { lockedNoteBodyPlaceholder } from '../noteLock/NoteLockNote';
 
 const allToolSettings = [
 	'ai.tool.search_notes.enabled',
@@ -36,7 +41,9 @@ describe('McpServer', () => {
 		await setupDatabaseAndSynchronizer(1);
 		await switchClient(1);
 		Setting.setValue('mcp.enabled', true);
+		Setting.setValue('featureFlag.noteLock', false);
 		enableAllTools();
+		AiService.instance().setEmbeddingProvider(null);
 	});
 
 	test('returns protocol version and server info on initialize', async () => {
@@ -70,6 +77,22 @@ describe('McpServer', () => {
 		expect(updateNote).toBeTruthy();
 		expect(createNote.description).toMatch(/^\(Disabled tool\)/);
 		expect(updateNote.description).toMatch(/^\(Disabled tool\)/);
+	});
+
+	test('redacts note content from logged tool input', () => {
+		expect(redactToolInput({
+			id: 'abc',
+			title: 'Secret',
+			replace_text: { find: 'old', replace: 'new' },
+			section_edit: { section: '1.2', expected_heading: 'Tasks', mode: 'append', text: '- item' },
+			tags: ['work'],
+		})).toEqual({
+			id: 'abc',
+			title: '[6 chars]',
+			replace_text: { find: '[3 chars]', replace: '[3 chars]' },
+			section_edit: { section: '1.2', expected_heading: 'Tasks', mode: 'append', text: '[6 chars]' },
+			tags: ['work'],
+		});
 	});
 
 	test('returns MethodNotFound for unknown methods', async () => {
@@ -138,6 +161,31 @@ describe('McpServer', () => {
 		expect(payload.body).toBe('Discuss roadmap');
 		expect(payload.notebook_title).toBe('Work');
 		expect(payload.tags).toEqual(['important']);
+	});
+
+	test('read_note and read_notes hide locked bodies only when note lock is enabled', async () => {
+		const cipher = noteLockCipherTextStandIn();
+		const locked = await Note.save({ title: 'Locked', body: cipher, is_locked: 1 });
+		const plain = await Note.save({ title: 'Plain', body: 'plain text' });
+		const call = (name: string, args: Record<string, unknown>) => McpServer.instance().handleRequest({
+			jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
+		});
+
+		Setting.setValue('featureFlag.noteLock', true);
+		const single = parseToolResult((await call('read_note', { id: locked.id })).result);
+		expect(single.body).toBe(lockedNoteBodyPlaceholder);
+		expect(single.body_length).toBe(lockedNoteBodyPlaceholder.length);
+		const outlined = parseToolResult((await call('read_note', { id: locked.id, outline: true, offset: 2, max_chars: 1 })).result);
+		expect(outlined.body).toBe(lockedNoteBodyPlaceholder);
+		expect(outlined.has_more).toBe(false);
+		const section = parseToolResult((await call('read_note', { id: locked.id, section: '1' })).result);
+		expect(section.body).toBe(lockedNoteBodyPlaceholder);
+		const batch = parseToolResult((await call('read_notes', { ids: [locked.id, plain.id] })).result);
+		expect(batch.notes.map((n: { body: string }) => n.body)).toEqual([lockedNoteBodyPlaceholder, 'plain text']);
+
+		Setting.setValue('featureFlag.noteLock', false);
+		expect(parseToolResult((await call('read_note', { id: locked.id })).result).body).toBe(cipher);
+		expect(parseToolResult((await call('read_notes', { ids: [locked.id] })).result).notes[0].body).toBe(cipher);
 	});
 
 	test('read_note refuses trashed notes', async () => {
@@ -484,6 +532,24 @@ describe('McpServer', () => {
 		expect(reloaded.body).toBe('start-end');
 	});
 
+	test('update_note rejects all changes to locked notes regardless of note lock feature flag', async () => {
+		const cipher = noteLockCipherTextStandIn();
+		const locked = await Note.save({ title: 'Locked', body: cipher, is_locked: 1 });
+		for (const noteLockEnabled of [true, false]) {
+			Setting.setValue('featureFlag.noteLock', noteLockEnabled);
+			for (const change of [{ title: 'Changed' }, { append: 'extra' }, { body: 'Plain' }]) {
+				const response = await McpServer.instance().handleRequest({
+					jsonrpc: '2.0', id: 1, method: 'tools/call',
+					params: { name: 'update_note', arguments: { id: locked.id, ...change } },
+				});
+				expect(response.result.isError).toBe(true);
+				expect(response.result.content[0].text).toContain('Locked notes cannot be updated');
+			}
+		}
+		expect((await Note.load(locked.id)).title).toBe('Locked');
+		expect((await Note.load(locked.id)).body).toBe(cipher);
+	});
+
 	test('update_note replace_text fails on ambiguous match', async () => {
 		const folder = await Folder.save({ title: 'F' });
 		const note = await Note.save({ title: 't', body: 'foo bar foo', parent_id: folder.id });
@@ -521,6 +587,37 @@ describe('McpServer', () => {
 		expect(reloaded.body).toBe('hello there');
 	});
 
+	test('update_note section_edit edits one section', async () => {
+		const folder = await Folder.save({ title: 'F' });
+		const note = await Note.save({ title: 't', body: '# One\n\na\n\n# Two\n\nb\n', parent_id: folder.id });
+
+		const response = await McpServer.instance().handleRequest({
+			jsonrpc: '2.0', id: 1, method: 'tools/call',
+			params: { name: 'update_note', arguments: { id: note.id, section_edit: { section: '2', expected_heading: 'Two', mode: 'replace', text: '\nc\n' } } },
+		});
+		expect(response.result.isError).toBeFalsy();
+
+		const reloaded = await Note.load(note.id);
+		expect(reloaded.body).toBe('# One\n\na\n\n# Two\n\nc\n');
+	});
+
+	test.each([
+		[{ section_edit: { section: '1', expected_heading: 'Two', mode: 'append', text: 'x' } }, /now "One"/],
+		[{ section_edit: { section: 'One', mode: 'append', text: 'x' }, append: 'y' }, /cannot be combined/],
+	])('update_note rejects section_edit and leaves the note unchanged (%#)', async (args, expectedError) => {
+		const folder = await Folder.save({ title: 'F' });
+		const body = '# One\n\na\n\n# Two\n\nb\n';
+		const note = await Note.save({ title: 't', body, parent_id: folder.id });
+
+		const response = await McpServer.instance().handleRequest({
+			jsonrpc: '2.0', id: 1, method: 'tools/call',
+			params: { name: 'update_note', arguments: { id: note.id, ...args } },
+		});
+		expect(response.result.isError).toBe(true);
+		expect(response.result.content[0].text).toMatch(expectedError);
+		expect((await Note.load(note.id)).body).toBe(body);
+	});
+
 	test('handler throwing a plain Error surfaces as JSON-RPC InternalError, not a tool error', async () => {
 		// Forge an internal-bug scenario by passing a clearly invalid id format
 		// straight through; the Note model will throw an internal Error rather
@@ -546,6 +643,190 @@ describe('McpServer', () => {
 		});
 		expect(response.result.isError).toBe(true);
 		expect(response.result.content[0].text).toMatch(/embedding|AI/);
+	});
+
+	// Hand-crafted unit vectors so similarity is deterministic: the source's first
+	// chunk matches chunk 1 of "near", its second chunk matches "other", and
+	// "unrelated" matches neither.
+	const seedRelatedNotes = async () => {
+		const folder1 = await Folder.save({ title: 'F1' });
+		const folder2 = await Folder.save({ title: 'F2' });
+		const source = await Note.save({ title: 'Source', parent_id: folder1.id });
+		const near = await Note.save({ title: 'Near', parent_id: folder1.id });
+		const other = await Note.save({ title: 'Other', parent_id: folder2.id });
+		const unrelated = await Note.save({ title: 'Unrelated', parent_id: folder1.id });
+		// saveChunks reads back last_insert_rowid(), which pending ItemChange inserts can overwrite.
+		await ItemChange.waitForAllSaved();
+		await NoteEmbedding.saveChunks(source.id, 'test-model', [
+			{ chunkIndex: 0, chunkText: 'source 0', vector: [1, 0, 0, 0] },
+			{ chunkIndex: 1, chunkText: 'source 1', vector: [0, 1, 0, 0] },
+		]);
+		await NoteEmbedding.saveChunks(near.id, 'test-model', [
+			{ chunkIndex: 0, chunkText: 'near 0', vector: [0, 0, 1, 0] },
+			{ chunkIndex: 1, chunkText: 'near 1', vector: [0.96, 0.28, 0, 0] },
+		]);
+		await NoteEmbedding.saveChunks(other.id, 'test-model', [
+			{ chunkIndex: 0, chunkText: 'other 0', vector: [0.28, 0.96, 0, 0] },
+		]);
+		await NoteEmbedding.saveChunks(unrelated.id, 'test-model', [
+			{ chunkIndex: 0, chunkText: 'unrelated 0', vector: [0, 0, 0, 1] },
+		]);
+		return { folder1, source, near, other };
+	};
+
+	test('should return the best chunk of each related note from related_notes, excluding the source', async () => {
+		if (!db(1).sqliteVecAvailable()) return;
+		await setUpSemanticSearch();
+		// note_embeddings isn't reset by test-utils — start clean.
+		await NoteEmbedding.clearAll();
+		const { folder1, source, near, other } = await seedRelatedNotes();
+
+		const response = await McpServer.instance().handleRequest({
+			jsonrpc: '2.0', id: 1, method: 'tools/call',
+			params: { name: 'related_notes', arguments: { id: source.id } },
+		});
+		const payload = parseToolResult(response.result);
+		expect(payload.results.map((r: { note_id: string }) => r.note_id).sort()).toEqual([near.id, other.id].sort());
+		const nearResult = payload.results.find((r: { note_id: string }) => r.note_id === near.id);
+		expect(nearResult).toMatchObject({ title: 'Near', notebook_id: folder1.id, chunk_index: 1, chunk_text: 'near 1', score: 0.96 });
+
+		const scoped = await McpServer.instance().handleRequest({
+			jsonrpc: '2.0', id: 1, method: 'tools/call',
+			params: { name: 'related_notes', arguments: { id: source.id, notebook_id: folder1.id } },
+		});
+		expect(parseToolResult(scoped.result).results.map((r: { note_id: string }) => r.note_id)).toEqual([near.id]);
+	});
+
+	test('should search with at most 10 vectors of a long note in related_notes, keeping the first and last chunk', async () => {
+		if (!db(1).sqliteVecAvailable()) return;
+		await setUpSemanticSearch();
+		await NoteEmbedding.clearAll();
+		const source = await Note.save({ title: 'Long' });
+		await ItemChange.waitForAllSaved();
+		const chunkCount = 15;
+		await NoteEmbedding.saveChunks(source.id, 'test-model', Array.from({ length: chunkCount }, (_, i) => ({
+			chunkIndex: i,
+			chunkText: `long ${i}`,
+			vector: i === 0 ? [1, 0, 0, 0] : i === chunkCount - 1 ? [0, 1, 0, 0] : [0, 0, 1, 0],
+		})));
+
+		const similaritySearch = jest.spyOn(NoteEmbedding, 'similaritySearch');
+		const response = await McpServer.instance().handleRequest({
+			jsonrpc: '2.0', id: 1, method: 'tools/call',
+			params: { name: 'related_notes', arguments: { id: source.id } },
+		});
+		expect(response.result.isError).toBeFalsy();
+		expect(similaritySearch).toHaveBeenCalledTimes(10);
+		expect(similaritySearch.mock.calls[0][0]).toEqual([1, 0, 0, 0]);
+		expect(similaritySearch.mock.calls[9][0]).toEqual([0, 1, 0, 0]);
+		similaritySearch.mockRestore();
+	});
+
+	test.each([
+		['without a scope', false, ['Max health diary', 'Pet insurance claim for Max']],
+		['with a notebook scope', true, ['Pet insurance claim for Max']],
+	])('should not let a note with many close chunks crowd out other related_notes results, %s', async (_case, scoped, expected) => {
+		if (!db(1).sqliteVecAvailable()) return;
+		await setUpSemanticSearch();
+		await NoteEmbedding.clearAll();
+		const pets = await Folder.save({ title: 'Pets' });
+		const journal = await Folder.save({ title: 'Journal' });
+		const source = await Note.save({ title: 'Max dental cleaning', parent_id: pets.id });
+		const diary = await Note.save({ title: 'Max health diary', parent_id: journal.id });
+		const insurance = await Note.save({ title: 'Pet insurance claim for Max', parent_id: pets.id });
+		await ItemChange.waitForAllSaved();
+		await NoteEmbedding.saveChunks(source.id, 'test-model', [{ chunkIndex: 0, chunkText: 'dental cleaning', vector: [1, 0, 0, 0] }]);
+		await NoteEmbedding.saveChunks(diary.id, 'test-model', Array.from({ length: 50 }, (_, i) => ({
+			chunkIndex: i,
+			chunkText: `diary entry ${i}`,
+			vector: [0.96, 0.28, 0, 0],
+		})));
+		await NoteEmbedding.saveChunks(insurance.id, 'test-model', [{ chunkIndex: 0, chunkText: 'insurance claim', vector: [0.936, 0, 0.352, 0] }]);
+
+		const response = await McpServer.instance().handleRequest({
+			jsonrpc: '2.0', id: 1, method: 'tools/call',
+			params: { name: 'related_notes', arguments: { id: source.id, notebook_id: scoped ? pets.id : undefined } },
+		});
+		expect(parseToolResult(response.result).results.map((r: { title: string }) => r.title)).toEqual(expected);
+	});
+
+	test('should return related_notes for a source note with more chunks than the KNN k limit', async () => {
+		if (!db(1).sqliteVecAvailable()) return;
+		await setUpSemanticSearch();
+		await NoteEmbedding.clearAll();
+		const work = await Folder.save({ title: 'Work' });
+		const source = await Note.save({ title: 'IT support ticket log', parent_id: work.id });
+		const other = await Note.save({ title: 'Printer setup', parent_id: work.id });
+		await ItemChange.waitForAllSaved();
+		// sqlite-vec allows at most k = 4096.
+		await NoteEmbedding.saveChunks(source.id, 'test-model', Array.from({ length: 4100 }, (_, i) => ({
+			chunkIndex: i,
+			chunkText: `ticket ${i}`,
+			vector: [1, 0, 0, 0],
+		})));
+		await NoteEmbedding.saveChunks(other.id, 'test-model', [{ chunkIndex: 0, chunkText: 'printer', vector: [0.96, 0.28, 0, 0] }]);
+
+		for (const notebookId of [undefined, work.id]) {
+			const response = await McpServer.instance().handleRequest({
+				jsonrpc: '2.0', id: 1, method: 'tools/call',
+				params: { name: 'related_notes', arguments: { id: source.id, notebook_id: notebookId } },
+			});
+			expect(response.result.isError).toBeFalsy();
+			expect(parseToolResult(response.result).results.map((r: { note_id: string }) => r.note_id)).toEqual([other.id]);
+		}
+	});
+
+	test('should disable related_notes when the semantic_search_notes setting is off', async () => {
+		Setting.setValue('ai.tool.semantic_search_notes.enabled', false);
+		const note = await Note.save({ title: 'N' });
+		const response = await McpServer.instance().handleRequest({
+			jsonrpc: '2.0', id: 1, method: 'tools/call',
+			params: { name: 'related_notes', arguments: { id: note.id } },
+		});
+		expect(response.result.isError).toBe(true);
+		expect(response.result.content[0].text).toMatch(/is disabled/);
+	});
+
+	const relatedNotesErrorCases: [string, ()=> Promise<string>, RegExp][] = [
+		['vector search is unavailable', async () => {
+			jest.spyOn(NoteEmbedding, 'vectorSearchAvailable').mockReturnValueOnce(false);
+			return (await Note.save({ title: 'N' })).id;
+		}, /unavailable on this platform/],
+		['nothing is indexed', async () => (await Note.save({ title: 'N' })).id, /not indexed yet/],
+		['the note does not exist', async () => 'a1b2c3d4e5f60718293a4b5c6d7e8f90', /Note not found/],
+		['the note is empty', async () => (await Note.save({})).id, /can't be indexed/],
+		['the note is not indexed yet', async () => {
+			await seedRelatedNotes();
+			return (await Note.save({ title: 'New' })).id;
+		}, /not indexed yet/],
+		['the note has chunks but no vectors', async () => {
+			const { source } = await seedRelatedNotes();
+			await db(1).exec('DELETE FROM note_embeddings_vec WHERE rowid IN (SELECT id FROM note_embeddings_meta WHERE note_id = ?)', [source.id]);
+			return source.id;
+		}, /not indexed yet/],
+	];
+
+	test.each(relatedNotesErrorCases)('should return a clear related_notes error when %s', async (_case, setup, expected) => {
+		if (!db(1).sqliteVecAvailable()) return;
+		await setUpSemanticSearch();
+		await NoteEmbedding.clearAll();
+		const id = await setup();
+		const response = await McpServer.instance().handleRequest({
+			jsonrpc: '2.0', id: 1, method: 'tools/call',
+			params: { name: 'related_notes', arguments: { id } },
+		});
+		expect(response.result.isError).toBe(true);
+		expect(response.result.content[0].text).toMatch(expected);
+	});
+
+	test('should reject an invalid relevance in related_notes', async () => {
+		const note = await Note.save({ title: 'N' });
+		const response = await McpServer.instance().handleRequest({
+			jsonrpc: '2.0', id: 1, method: 'tools/call',
+			params: { name: 'related_notes', arguments: { id: note.id, relevance: 'Strict' } },
+		});
+		expect(response.result.isError).toBe(true);
+		expect(response.result.content[0].text).toMatch(/Invalid "relevance"/);
 	});
 
 	test('create_note creates a note in the chosen notebook', async () => {
